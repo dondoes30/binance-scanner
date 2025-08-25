@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Binance Futures Liquidity Grab Scanner</title>
+  <style>
+    body { font-family: Arial, sans-serif; background: #0d1117; color: #c9d1d9; }
+    h1 { margin-bottom: 0; }
+    .controls { margin: 15px 0; }
+    label { margin-right: 10px; }
+    button { margin: 5px; padding: 6px 12px; border: none; border-radius: 5px; cursor: pointer; }
+    button.start { background: #238636; color: white; }
+    button.stop { background: #da3633; color: white; }
+    table { width: 100%; border-collapse: collapse; margin-top: 20px; }
+    th, td { padding: 8px; border: 1px solid #30363d; text-align: center; }
+    th { background: #161b22; }
+    tr.bull { background: #163e26; } /* green background for bullish */
+    tr.bear { background: #3e1616; } /* red background for bearish */
+  </style>
+</head>
+<body>
+  <h1>Binance Futures Scanner</h1>
+  <p>Shows coins where <b>X signal</b> and <b>Stoch RSI</b> align (OB/OS)</p>
+
+  <!-- Controls -->
+  <div class="controls">
+    <strong>Timeframes:</strong><br>
+    <label><input type="checkbox" value="1m">1m</label>
+    <label><input type="checkbox" value="5m">5m</label>
+    <label><input type="checkbox" value="15m" checked>15m</label>
+    <label><input type="checkbox" value="1h" checked>1h</label>
+    <label><input type="checkbox" value="2h" checked>2h</label>
+    <label><input type="checkbox" value="4h" checked>4h</label>
+    <label><input type="checkbox" value="1d" checked>1d</label>
+    <br><br>
+    <button class="start" onclick="startScan()">Start</button>
+    <button class="stop" onclick="stopScan()">Stop</button>
+  </div>
+
+  <!-- Results -->
+  <table id="scanner">
+    <thead>
+      <tr>
+        <th>Symbol</th>
+        <th>Timeframe</th>
+        <th>Signal</th>
+        <th>Stoch RSI</th>
+      </tr>
+    </thead>
+    <tbody></tbody>
+  </table>
+
+<script>
+let scanInterval = null;
+let isRunning = false;
+const limit = 200;
+
+// === Fetch all USDT perpetual futures symbols ===
+async function fetchSymbols() {
+  const url = "https://fapi.binance.com/fapi/v1/exchangeInfo";
+  const res = await fetch(url);
+  const data = await res.json();
+  return data.symbols
+    .filter(s => s.contractType === "PERPETUAL" && s.quoteAsset === "USDT")
+    .map(s => s.symbol);
+}
+
+async function fetchKlines(symbol, interval) {
+  const url = `https://fapi.binance.com/fapi/v1/klines?symbol=${symbol}&interval=${interval}&limit=${limit}`;
+  const res = await fetch(url);
+  return await res.json();
+}
+
+// === RSI calculation ===
+function calcRSI(closes, period=14) {
+  let gains = 0, losses = 0;
+  for (let i = 1; i < period+1; i++) {
+    const diff = closes[i] - closes[i-1];
+    if (diff >= 0) gains += diff; else losses -= diff;
+  }
+  let avgGain = gains/period, avgLoss = losses/period;
+  let rsi = [100 - (100 / (1 + avgGain/avgLoss))];
+  for (let i = period+1; i < closes.length; i++) {
+    const diff = closes[i] - closes[i-1];
+    if (diff >= 0) { avgGain = (avgGain*(period-1)+diff)/period; avgLoss = (avgLoss*(period-1))/period; }
+    else { avgGain = (avgGain*(period-1))/period; avgLoss = (avgLoss*(period-1)-diff)/period; }
+    const rs = avgGain/avgLoss;
+    rsi.push(100 - (100 / (1 + rs)));
+  }
+  return rsi;
+}
+
+// === Stoch RSI ===
+function calcStochRSI(rsiArr, period=14) {
+  const result = [];
+  for (let i = period; i < rsiArr.length; i++) {
+    const slice = rsiArr.slice(i-period, i);
+    const minRsi = Math.min(...slice);
+    const maxRsi = Math.max(...slice);
+    const val = ((rsiArr[i] - minRsi) / (maxRsi - minRsi)) * 100;
+    result.push(val);
+  }
+  return result;
+}
+
+// === Liquidity Grab Detection ===
+function detectLiqGrab(candles) {
+  const last = candles.slice(-1)[0];
+  const open = parseFloat(last[1]);
+  const high = parseFloat(last[2]);
+  const low = parseFloat(last[3]);
+  const close = parseFloat(last[4]);
+
+  const prevHigh = Math.max(...candles.slice(-5,-1).map(c=>parseFloat(c[2])));
+  const prevLow = Math.min(...candles.slice(-5,-1).map(c=>parseFloat(c[3])));
+
+  if (high > prevHigh && close < prevHigh) return "Bearish X";
+  if (low < prevLow && close > prevLow) return "Bullish X";
+  return null;
+}
+
+// === Scanner ===
+async function scan() {
+  if (!isRunning) return;
+
+  const tbody = document.querySelector("#scanner tbody");
+  tbody.innerHTML = "";
+
+  const symbols = await fetchSymbols();
+  const tfCheckboxes = document.querySelectorAll(".controls input[type=checkbox]:checked");
+  const timeframes = Array.from(tfCheckboxes).map(cb => cb.value);
+
+  for (let symbol of symbols) {
+    for (let tf of timeframes) {
+      if (!isRunning) return; // stop gracefully mid-loop
+      try {
+        const data = await fetchKlines(symbol, tf);
+        const closes = data.map(c=>parseFloat(c[4]));
+        const rsi = calcRSI(closes);
+        const stochRSI = calcStochRSI(rsi);
+
+        // Align Stoch RSI with candles
+        const offset = closes.length - stochRSI.length;
+        const lastIndex = stochRSI.length - 1;
+        const lastStoch = stochRSI[lastIndex];
+        const candlesForCheck = data.slice(0, offset + lastIndex + 1);
+
+        // Detect liquidity grab at same bar
+        const signal = detectLiqGrab(candlesForCheck);
+
+        // ✅ Require BOTH alignment in same direction
+        let valid = false;
+        if (signal === "Bullish X" && lastStoch < 20) valid = true;
+        if (signal === "Bearish X" && lastStoch > 80) valid = true;
+
+        if (valid) {
+          const row = document.createElement("tr");
+          if (signal.includes("Bullish")) row.classList.add("bull");
+          if (signal.includes("Bearish")) row.classList.add("bear");
+          row.innerHTML = `<td>${symbol}</td><td>${tf}</td><td>${signal}</td><td>${lastStoch.toFixed(2)}</td>`;
+          tbody.appendChild(row);
+        }
+
+      } catch(e) {
+        console.error("Error fetching data for", symbol, tf, e);
+      }
+    }
+  }
+}
+
+// === Control Functions ===
+function startScan() {
+  if (isRunning) return;
+  isRunning = true;
+  scan();
+  scanInterval = setInterval(scan, 120000); // every 2 min
+}
+
+function stopScan() {
+  isRunning = false;
+  if (scanInterval) {
+    clearInterval(scanInterval);
+    scanInterval = null;
+  }
+  console.log("Scanner stopped.");
+}
+</script>
+</body>
+</html>

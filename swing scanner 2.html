@@ -1,0 +1,373 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Binance USDT‑M Futures — Confluence Scanner</title>
+<style>
+  :root { --bg:#0f1222; --card:#161a33; --ink:#e9ecff; --muted:#a7b0d8; --up:#16c784; --dn:#ff5e57; --warn:#ffb020; --accent:#6c7bff; }
+  html,body{background:var(--bg);color:var(--ink);font-family:Inter,system-ui,Segoe UI,Roboto,Arial,sans-serif}
+  .wrap{max-width:1200px;margin:24px auto;padding:0 16px}
+  h1{font-size:20px;margin:0 0 12px}
+  .card{background:var(--card);border:1px solid #22274b;border-radius:12px;padding:14px 16px;margin:12px 0}
+  .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+  select,button,input{background:#0e1130;color:var(--ink);border:1px solid #293066;border-radius:10px;padding:10px 12px}
+  button{background:var(--accent);border:none;cursor:pointer}
+  button.secondary{background:#27307a}
+  .small{color:var(--muted);font-size:12px}
+  table{width:100%;border-collapse:separate;border-spacing:0 8px}
+  th,td{padding:10px 12px;text-align:left;font-size:14px;vertical-align:top}
+  thead th{color:var(--muted);font-weight:600;cursor:pointer}
+  tbody tr{background:var(--card);border:1px solid #212756}
+  .tag{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;margin-right:6px}
+  .long{background:rgba(22,199,132,.12);color:var(--up);border:1px solid rgba(22,199,132,.35)}
+  .short{background:rgba(255,94,87,.12);color:var(--dn);border:1px solid rgba(255,94,87,.35)}
+  .neutral{background:rgba(108,123,255,.12);color:var(--accent);border:1px solid rgba(108,123,255,.35)}
+  .ok{color:var(--up)} .bad{color:var(--dn)} .warn{color:var(--warn)}
+  .progress{height:6px;background:#0b0e25;border-radius:6px;overflow:hidden;margin-top:8px}
+  .bar{height:100%;background:linear-gradient(90deg,#6c7bff,#16c784);width:0%}
+  .mono{font-family:ui-monospace,Menlo,Consolas,monospace}
+  .sortable.asc::after{content:" ▲";font-size:10px;color:var(--muted)}
+  .sortable.desc::after{content:" ▼";font-size:10px;color:var(--muted)}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Binance USDT‑M Futures — Confluence Scanner</h1>
+  <div class="card">
+    <div class="row">
+      <label>Timeframe:
+        <select id="tf">
+          <option value="15m">15m</option>
+          <option value="30m">30m</option>
+          <option value="1h" selected>1h</option>
+          <option value="4h">4h</option>
+        </select>
+      </label>
+      <label>Lookback bars:
+        <input id="lookback" type="number" min="150" max="1500" step="50" value="500"/>
+      </label>
+      <label>Wall radius (±%):
+        <input id="wallPct" type="number" min="0.05" max="2" step="0.05" value="0.5"/>
+      </label>
+      <label>Wall min notional ($):
+        <input id="wallMin" type="number" min="1000" step="100" value="50000"/>
+      </label>
+      <label>Max symbols:
+        <input id="maxSyms" type="number" min="10" max="400" step="10" value="200"/>
+      </label>
+      <button id="scanBtn">Scan</button>
+      <button id="stopBtn" class="secondary">Stop</button>
+    </div>
+    <div class="small" id="status">Idle.</div>
+    <div class="progress"><div class="bar" id="bar"></div></div>
+  </div>
+
+  <div class="card">
+    <table id="scannerTable">
+      <thead>
+        <tr>
+          <th data-key="symbol">Symbol</th>
+          <th data-key="tf">TF</th>
+          <th data-key="signal">Signal</th>
+          <th data-key="price">Price</th>
+          <th>Details</th>
+          <th data-key="tp">Target (TP)</th>
+        </tr>
+      </thead>
+      <tbody id="rows"></tbody>
+    </table>
+    <div class="small">Click headers to sort. Setup = S/R + RSI divergence + order‑book wall (+ volume & 4h trend filters).</div>
+  </div>
+
+  <div class="small">This is general information only and not financial advice. For personal guidance, please talk to a licensed professional.</div>
+</div>
+
+<script>
+const API = 'https://fapi.binance.com';
+const statusEl = document.getElementById('status');
+const barEl = document.getElementById('bar');
+const rowsEl = document.getElementById('rows');
+
+let scanResults = [];
+let stopRequested = false;
+const aborters = new Set();
+
+// --------- Utilities ----------
+const sleep = ms => new Promise(r=>setTimeout(r,ms));
+const sma = (arr, n) => {
+  if (arr.length < n) return null;
+  let s=0, out=[];
+  for (let i=0;i<arr.length;i++){
+    s += arr[i];
+    if (i>=n) s -= arr[i-n];
+    if (i>=n-1) out.push(s/n);
+  }
+  return out;
+};
+const ema = (arr, n) => {
+  if (arr.length < n) return null;
+  const k = 2/(n+1);
+  let e = arr.slice(0,n).reduce((a,b)=>a+b,0)/n, out=[e];
+  for (let i=n;i<arr.length;i++){ e = arr[i]*k + e*(1-k); out.push(e); }
+  return out;
+};
+function rsi(closes, period=14){
+  if (closes.length<=period) return Array(closes.length).fill(null);
+  let gains=0, losses=0;
+  for (let i=1;i<=period;i++){
+    const d=closes[i]-closes[i-1]; if (d>=0) gains+=d; else losses-=d;
+  }
+  gains/=period; losses/=period;
+  const out = Array(period).fill(null);
+  out.push(100 - (100/(1 + (losses===0?100:gains/losses))));
+  for (let i=period+1;i<closes.length;i++){
+    const d=closes[i]-closes[i-1];
+    const g=d>0?d:0, l=d<0?-d:0;
+    gains=(gains*(period-1)+g)/period;
+    losses=(losses*(period-1)+l)/period;
+    const rs = (losses===0?100:gains/losses);
+    out.push(100 - (100/(1+rs)));
+  }
+  return out;
+}
+function findPivots(arr, left=3, right=3, type='high'){
+  const pivots=[];
+  for (let i=left;i<arr.length-right;i++){
+    let ok=true;
+    for (let j=1;j<=left;j++){
+      if (type==='high' && arr[i] <= arr[i-j]) ok=false;
+      if (type==='low'  && arr[i] >= arr[i-j]) ok=false;
+    }
+    for (let j=1;j<=right;j++){
+      if (type==='high' && arr[i] <= arr[i+j]) ok=false;
+      if (type==='low'  && arr[i] >= arr[i+j]) ok=false;
+    }
+    if (ok) pivots.push({idx:i, val:arr[i]});
+  }
+  return pivots;
+}
+function checkDivergence(priceArr, rsiArr, kind='bull'){
+  const lows = findPivots(priceArr,3,3,'low');
+  const highs = findPivots(priceArr,3,3,'high');
+  if (kind==='bull' && lows.length>=2){
+    const a=lows[lows.length-2], b=lows[lows.length-1];
+    const ra=rsiArr[a.idx], rb=rsiArr[b.idx];
+    if (ra!=null && rb!=null) return {ok:(b.val<a.val && rb>ra), a, b, ra, rb};
+  }
+  if (kind==='bear' && highs.length>=2){
+    const a=highs[highs.length-2], b=highs[highs.length-1];
+    const ra=rsiArr[a.idx], rb=rsiArr[b.idx];
+    if (ra!=null && rb!=null) return {ok:(b.val>a.val && rb<ra), a, b, ra, rb};
+  }
+  return {ok:false};
+}
+function nearestSR(closes){
+  const lowP = findPivots(closes,3,3,'low');
+  const highP= findPivots(closes,3,3,'high');
+  return { support: lowP.length? lowP[lowP.length-1].val : null,
+           resistance: highP.length? highP[highP.length-1].val : null };
+}
+function lastSwingHL(candles, bars=30){
+  const slice = candles.slice(-bars);
+  let lastHigh = -Infinity, lastLow = Infinity;
+  slice.forEach(c=>{ if (c.h>lastHigh) lastHigh=c.h; if (c.l<lastLow) lastLow=c.l; });
+  return { lastHigh: isFinite(lastHigh)?lastHigh:null, lastLow: isFinite(lastLow)?lastLow:null };
+}
+
+// ---------- API helpers ----------
+async function api(path, params={}, signal){
+  const url = new URL(API + path);
+  Object.entries(params).forEach(([k,v])=> url.searchParams.set(k, v));
+  const r = await fetch(url, {signal});
+  if (!r.ok) throw new Error(`HTTP ${r.status} at ${path}`);
+  return r.json();
+}
+async function getPerpSymbols(max=200, signal){
+  const info = await api('/fapi/v1/exchangeInfo', {}, signal);
+  const syms = info.symbols
+    .filter(s=> s.contractType==='PERPETUAL' && s.status==='TRADING' && s.quoteAsset==='USDT')
+    .map(s=> s.symbol);
+  return syms.slice(0, max);
+}
+async function getKlines(symbol, interval, limit, signal){
+  const data = await api('/fapi/v1/klines', {symbol, interval, limit}, signal);
+  return data.map(r=>({ t:+r[0], o:+r[1], h:+r[2], l:+r[3], c:+r[4], v:+r[5] }));
+}
+async function getDepth(symbol, limit=1000, signal){
+  const d = await api('/fapi/v1/depth', {symbol, limit}, signal);
+  return {
+    bids: d.bids.map(([p,q])=>({p:+p, q:+q})),
+    asks: d.asks.map(([p,q])=>({p:+p, q:+q}))
+  };
+}
+
+// ---------- Core scan ----------
+async function scanSymbol(symbol, tf, opts, signal){
+  const { lookback, wallPct, wallMin } = opts;
+
+  // candles for TF
+  const kl = await getKlines(symbol, tf, Math.max(200, lookback), signal);
+  if (kl.length<60) return null;
+  const closes = kl.map(k=>k.c);
+  const vols   = kl.map(k=>k.v);
+  const last   = closes[closes.length-1];
+
+  // RSI & volume
+  const rsiArr = rsi(closes,14);
+  const rsiNow = rsiArr[rsiArr.length-1];
+  const volSMA = sma(vols,20);
+  const volOk  = volSMA ? (vols[vols.length-1] > volSMA[volSMA.length-1]) : false;
+
+  // S/R proximity
+  const {support, resistance} = nearestSR(closes);
+  const atSupport    = support ? (last <= support*1.01) : false;
+  const atResistance = resistance ? (last >= resistance*0.99) : false;
+
+  // Divergences
+  const bullDiv = checkDivergence(closes, rsiArr, 'bull');
+  const bearDiv = checkDivergence(closes, rsiArr, 'bear');
+
+  // Orderbook walls (±% around last)
+  const depth = await getDepth(symbol, 1000, signal);
+  const radius = last * (wallPct/100);
+  const bidNotional = depth.bids.filter(b=> b.p >= last - radius).reduce((a,b)=> a + b.p*b.q, 0);
+  const askNotional = depth.asks.filter(a=> a.p <= last + radius).reduce((a,b)=> a + b.p*b.q, 0);
+  const bidWall = bidNotional >= wallMin;
+  const askWall = askNotional >= wallMin;
+
+  // 4h trend filter (EMA50)
+  const kl4h = await getKlines(symbol, '4h', 200, signal);
+  const ema4 = ema(kl4h.map(k=>k.c), 50);
+  const trendUp4h = ema4 && (kl4h[kl4h.length-1].c > ema4[ema4.length-1]);
+  const trendDn4h = ema4 && (kl4h[kl4h.length-1].c < ema4[ema4.length-1]);
+
+  // Confluence & TP (single)
+  let signalTag = '—', tp = null;
+  const swings = lastSwingHL(kl, 30); // last 30 bars
+  const longOK  = atSupport && bullDiv.ok && bidWall && volOk && trendUp4h;
+  const shortOK = atResistance && bearDiv.ok && askWall && volOk && trendDn4h;
+  if (longOK)  { signalTag = 'LONG';  tp = swings.lastHigh; }
+  if (shortOK) { signalTag = 'SHORT'; tp = swings.lastLow;  }
+
+  return {
+    symbol, tf, price:last,
+    signal: signalTag,
+    rsiNow: rsiNow? Number(rsiNow.toFixed(1)) : null,
+    bullDiv: !!bullDiv.ok, bearDiv: !!bearDiv.ok,
+    bidWall: {ok:bidWall, notional:Math.round(bidNotional)},
+    askWall: {ok:askWall, notional:Math.round(askNotional)},
+    volOk, trendUp4h, trendDn4h,
+    support, resistance, tp
+  };
+}
+
+// ---------- UI render ----------
+function rowHTML(r){
+  const tag = r.signal==='LONG' ? `<span class="tag long">LONG</span>`
+            : r.signal==='SHORT'? `<span class="tag short">SHORT</span>`
+            : `<span class="tag neutral">No setup</span>`;
+  const fmt = (n,d=6)=> (n==null? '—' : (typeof n === 'number'? n.toFixed(d): n));
+  return `<tr>
+    <td class="mono">${r.symbol}</td>
+    <td>${r.tf}</td>
+    <td>${tag}</td>
+    <td class="mono">$${fmt(r.price)}</td>
+    <td>
+      RSI ${r.rsiNow ?? '—'} |
+      Div: ${r.bullDiv?'Bull✓':'Bull✗'}, ${r.bearDiv?'Bear✓':'Bear✗'} |
+      Walls: Bid $${r.bidWall.notional.toLocaleString()}, Ask $${r.askWall.notional.toLocaleString()} |
+      Vol: <span class="${r.volOk?'ok':'warn'}">${r.volOk?'> avg':'≤ avg'}</span> |
+      4h: <span class="${r.trendUp4h?'ok':'bad'}">Up ${r.trendUp4h?'✓':'✗'}</span> /
+          <span class="${r.trendDn4h?'ok':'bad'}">Down ${r.trendDn4h?'✓':'✗'}</span>
+    </td>
+    <td class="mono">$${fmt(r.tp)}</td>
+  </tr>`;
+}
+function renderTable(data){ rowsEl.innerHTML = data.map(rowHTML).join(''); }
+
+// Sorting
+let currentSort = {key:null, dir:1};
+document.querySelectorAll("#scannerTable thead th[data-key]").forEach(th=>{
+  th.classList.add('sortable');
+  th.addEventListener('click', ()=>{
+    const key = th.dataset.key;
+    currentSort = (currentSort.key===key) ? {key, dir: -currentSort.dir} : {key, dir:1};
+    const sorted = [...scanResults].sort((a,b)=>{
+      const va=a[key], vb=b[key];
+      if (typeof va==='number' && typeof vb==='number') return (va - vb)*currentSort.dir;
+      return String(va).localeCompare(String(vb))*currentSort.dir;
+    });
+    document.querySelectorAll("#scannerTable thead th").forEach(x=>x.classList.remove('asc','desc'));
+    th.classList.add(currentSort.dir===1?'asc':'desc');
+    renderTable(sorted);
+  });
+});
+
+// ---------- Scan runner ----------
+async function runScan(){
+  stopRequested = false;
+  rowsEl.innerHTML = '';
+  barEl.style.width = '0%';
+  const tf = document.getElementById('tf').value;
+  const lookback = +document.getElementById('lookback').value;
+  const wallPct  = +document.getElementById('wallPct').value;
+  const wallMin  = +document.getElementById('wallMin').value;
+  const maxSyms  = +document.getElementById('maxSyms').value;
+
+  const ctrl = new AbortController(); aborters.add(ctrl);
+  try{
+    statusEl.textContent = 'Loading symbols…';
+    const symbols = await getPerpSymbols(maxSyms, ctrl.signal);
+    statusEl.textContent = `Scanning ${symbols.length} symbols on ${tf}…`;
+
+    const out = [];
+    const concurrency = 4;        // be gentle to API
+    const delayBetween = 120;     // ms between tasks per worker
+    let done = 0;
+
+    async function worker(startIdx){
+      for (let i=startIdx; i<symbols.length && !stopRequested; i+=concurrency){
+        const s = symbols[i];
+        try{
+          const r = await scanSymbol(s, tf, {lookback, wallPct, wallMin}, ctrl.signal);
+          if (r) out.push(r);
+        }catch(e){ /* ignore per-symbol errors */ }
+        done++;
+        const pct = Math.round(100*done/symbols.length);
+        barEl.style.width = pct+'%';
+        statusEl.textContent = `Scanning… ${done}/${symbols.length} (${pct}%)`;
+        await sleep(delayBetween);
+      }
+    }
+    await Promise.all(Array.from({length:concurrency}, (_,i)=>worker(i)));
+
+    // Sort: setups first, then strongest wall
+    out.sort((a,b)=>{
+      const wa = Math.max(a.bidWall.notional, a.askWall.notional);
+      const wb = Math.max(b.bidWall.notional, b.askWall.notional);
+      const sa = a.signal==='—'?0:1, sb = b.signal==='—'?0:1;
+      if (sb-sa) return sb-sa;
+      return wb - wa;
+    });
+
+    scanResults = out;
+    renderTable(scanResults);
+    statusEl.textContent = stopRequested ? 'Stopped.' : `Done. ${out.filter(x=>x.signal!=='—').length} setups found.`;
+  }catch(err){
+    statusEl.textContent = 'Error: ' + err.message;
+  }finally{
+    aborters.delete(ctrl);
+  }
+}
+
+document.getElementById('scanBtn').addEventListener('click', runScan);
+document.getElementById('stopBtn').addEventListener('click', ()=>{
+  stopRequested = true;
+  for (const a of aborters){ try{ a.abort(); }catch{} }
+  aborters.clear();
+  statusEl.textContent = 'Stop requested.';
+});
+</script>
+</body>
+</html>
